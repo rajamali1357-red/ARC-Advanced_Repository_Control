@@ -2,6 +2,8 @@
 
 **Your files. Under control.**
 
+![ARC Main Interface](screenshots/arc-main-interface.webp)
+
 ARC is a cross-platform desktop file manager developed in C++ using the Qt 6 framework. It provides a clean, modern interface for browsing, organising and managing files and folders.
 
 ## Features
