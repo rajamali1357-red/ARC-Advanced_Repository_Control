@@ -32,8 +32,8 @@ ARC is a cross-platform desktop file manager developed in C++ using the Qt 6 fra
 
 - C++17 compatible compiler
 - CMake 3.21 or newer
-- Qt 6 Widgets
-- Qt 6 Concurrent
+- Qt 6.3 or newer (Widgets)
+- Qt 6.3 or newer (Concurrent)
 
 ### Build instructions
 
