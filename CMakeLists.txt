@@ -10,7 +10,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(Qt6 REQUIRED COMPONENTS Widgets Concurrent)
 
-add_executable(ARC
+add_executable(ARC WIN32
     main.cpp
     src/MainWindow.cpp
     src/MainWindow.h

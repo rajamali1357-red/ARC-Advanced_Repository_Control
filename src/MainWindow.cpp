@@ -1693,6 +1693,16 @@ void MainWindow::copySelected()
         return;
     }
 
+    const QString source = QDir::cleanPath(sourcePath);
+    const QString target = QDir::cleanPath(destinationFolder);
+    if (sourceInfo.isDir() &&
+        (target == source || target.startsWith(source + '/')))
+    {
+        QMessageBox::warning(this, "Invalid destination",
+                             "A folder cannot be copied inside itself.");
+        return;
+    }
+
     if (QFileInfo::exists(destinationPath))
     {
         QMessageBox::warning(this, "Already exists",
@@ -1741,7 +1751,7 @@ void MainWindow::moveSelected()
     if (sourceInfo.isDir())
     {
         const QString sourcePrefix =
-            QDir::cleanPath(sourcePath) + QDir::separator();
+            QDir::cleanPath(sourcePath) + '/';
         const QString cleanDestination = QDir::cleanPath(destinationFolder);
 
         if (cleanDestination == QDir::cleanPath(sourcePath) ||
