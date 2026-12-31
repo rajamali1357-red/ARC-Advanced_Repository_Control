@@ -1,3 +1,5 @@
+#include <QShortcut>
+#include <QKeySequence>
 #include "MainWindow.h"
 
 #include <QWidget>
@@ -38,6 +40,10 @@
 #include <QFutureWatcher>
 #include <QtConcurrent/QtConcurrentRun>
 #include <limits>
+#include <atomic>
+#include <QProgressDialog>
+#include <QEventLoop>
+#include <QUuid>
 
 namespace
 {
@@ -61,53 +67,72 @@ namespace
         return QString::number(size, 'f', 2) + " GB";
     }
 
-    bool copyDirectoryContents(const QString &sourcePath,
-                               const QString &destinationPath)
+    bool exists(const QString &path)
     {
-        QDir source(sourcePath);
-        if (!source.exists())
-            return false;
-
-        QDir destination;
-        if (!destination.mkpath(destinationPath))
-            return false;
-
-        const QFileInfoList entries = source.entryInfoList(
-            QDir::NoDotAndDotDot | QDir::AllEntries);
-
-        for (const QFileInfo &entry : entries)
-        {
-            const QString sourceEntry = entry.absoluteFilePath();
-            const QString destinationEntry =
-                destinationPath + QDir::separator() + entry.fileName();
-
-            if (entry.isSymLink())
-            {
-                if (!QFile::link(entry.symLinkTarget(), destinationEntry))
-                    return false;
-            }
-            else if (entry.isDir())
-            {
-                if (!copyDirectoryContents(sourceEntry, destinationEntry))
-                    return false;
-            }
-            else if (!QFile::copy(sourceEntry, destinationEntry))
-            {
-                return false;
-            }
-        }
-
-        return true;
+        const QFileInfo info(path);
+        return info.exists() || info.isSymLink();
     }
 
-    bool copyPath(const QString &sourcePath,
-                  const QString &destinationPath)
+    bool removePath(const QString &path)
     {
-        QFileInfo sourceInfo(sourcePath);
-        if (sourceInfo.isDir())
-            return copyDirectoryContents(sourcePath, destinationPath);
+        const QFileInfo info(path);
+        if (info.isDir() && !info.isSymLink())
+            return QDir(path).removeRecursively();
+        return QFile::remove(path);
+    }
 
-        return QFile::copy(sourcePath, destinationPath);
+    bool copyTree(const QString &from, const QString &to,
+                  const std::atomic<bool> &cancel, std::atomic<qint64> &done)
+    {
+        const QFileInfo info(from);
+        if (cancel)
+            return false;
+        if (info.isSymLink())
+            return QFile::link(info.symLinkTarget(), to);
+        if (info.isDir())
+        {
+            if (!QDir().mkdir(to) || !info.isReadable())
+                return false;
+            const QStringList names = QDir(from).entryList(
+                QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System);
+            for (const QString &name : names)
+                if (!copyTree(from + '/' + name, to + '/' + name, cancel, done))
+                    return false;
+            return true;
+        }
+        QFile in(from), out(to);
+        if (!info.isFile() || !in.open(QIODevice::ReadOnly) ||
+            !out.open(QIODevice::WriteOnly | QIODevice::NewOnly))
+            return false;
+        while (!in.atEnd())
+        {
+            const QByteArray block = in.read(1 << 20);
+            if (cancel || block.isEmpty() || out.write(block) != block.size())
+                return false;
+            done += block.size();
+        }
+        if (!out.flush())
+            return false;
+        out.setFileTime(info.lastModified(), QFileDevice::FileModificationTime);
+        out.close();
+        out.setPermissions(in.permissions());
+        return out.error() == QFileDevice::NoError;
+    }
+
+    // "name.txt" becomes "name (2).txt"
+    QString freeName(const QString &path)
+    {
+        const QFileInfo info(path);
+        const bool split = !info.isDir() && !info.completeBaseName().isEmpty()
+                           && !info.suffix().isEmpty();
+        const QString base = split ? info.completeBaseName() : info.fileName();
+        const QString ext = split ? '.' + info.suffix() : QString();
+        QString candidate;
+        int n = 2;
+        do
+            candidate = info.dir().filePath(QString("%1 (%2)%3").arg(base).arg(n++).arg(ext));
+        while (exists(candidate));
+        return candidate;
     }
 }
 
@@ -646,7 +671,7 @@ MainWindow::MainWindow(QWidget *parent)
     );
 
     fileView->setSelectionMode(
-        QAbstractItemView::SingleSelection
+        QAbstractItemView::ExtendedSelection
     );
 
     fileView->setSortingEnabled(true);
@@ -751,6 +776,20 @@ MainWindow::MainWindow(QWidget *parent)
             this, &MainWindow::startSearch);
 
     // Double-click behaviour
+    auto addShortcut = [this](const QKeySequence &key, auto action)
+    {
+        auto *shortcut = new QShortcut(key, fileView);
+        shortcut->setContext(Qt::WidgetShortcut);
+        connect(shortcut, &QShortcut::activated, this, [this, action]
+        {
+            (this->*action)();
+        });
+    };
+    addShortcut(Qt::Key_F2, &MainWindow::renameSelected);
+    addShortcut(Qt::Key_Delete, &MainWindow::deleteSelected);
+    addShortcut(Qt::Key_F5, &MainWindow::refreshView);
+    addShortcut(Qt::CTRL | Qt::Key_H, &MainWindow::toggleHidden);
+
     connect(fileView, &QTableView::doubleClicked,
             this, [this](const QModelIndex &index)
     {
@@ -1240,6 +1279,14 @@ void MainWindow::goUp()
 
 void MainWindow::refreshView()
 {
+    if (fileView->model() == searchResultsModel)
+    {
+        ++searchGeneration;
+        startSearch();
+        updateStorageInfo();
+        return;
+    }
+
     fileModel->setRootPath(QString());
     fileModel->setRootPath(currentPath);
 
@@ -1408,13 +1455,14 @@ void MainWindow::startSearch()
     });
 
     watcher->setFuture(
-        QtConcurrent::run([root, query]()
+        QtConcurrent::run([root, query,
+            hidden = fileModel->filter() & QDir::Hidden]()
         {
             QList<SearchResult> results;
 
             QDirIterator iterator(
                 root,
-                QDir::AllEntries | QDir::NoDotAndDotDot,
+                QDir::AllEntries | QDir::NoDotAndDotDot | hidden,
                 QDirIterator::Subdirectories
             );
 
@@ -1537,57 +1585,104 @@ void MainWindow::showNormalView()
 // FILE OPERATIONS
 // --------------------------------------------------
 
+QStringList MainWindow::selectedPaths() const
+{
+    QStringList paths;
+    const QModelIndexList rows = fileView->selectionModel()->selectedRows(0);
+    for (const QModelIndex &row : rows)
+        paths << (fileView->model() == fileModel
+                      ? fileModel->filePath(row) : row.data(Qt::UserRole).toString());
+    // Search results can hold a folder and its contents: keep only the folder
+    paths.sort();
+    QStringList result;
+    for (const QString &path : paths)
+    {
+        bool inside = false;
+        for (const QString &other : paths)
+            inside = inside || path.startsWith(other + '/');
+        if (!inside)
+            result << path;
+    }
+    return result;
+}
+
 QString MainWindow::selectedPath() const
 {
-    if (fileView->model() != fileModel)
-        return QString();
+    const QStringList paths = selectedPaths();
+    return paths.size() == 1 ? paths.first() : QString();
+}
 
-    const QModelIndex index = fileView->currentIndex();
-    if (!index.isValid())
-        return QString();
-
-    return fileModel->filePath(index);
+void MainWindow::toggleHidden()
+{
+    fileModel->setFilter(fileModel->filter() ^ QDir::Hidden);
+    refreshView();
 }
 
 void MainWindow::showContextMenu(const QPoint &position)
 {
-    if (fileView->model() != fileModel)
+    const QModelIndex clicked = fileView->indexAt(position);
+    const bool searching = fileView->model() != fileModel;
+    QMenu menu(this);
+
+    if (clicked.isValid())
+    {
+        if (!fileView->selectionModel()->isRowSelected(clicked.row(), clicked.parent()))
+            fileView->selectRow(clicked.row());
+        const bool one = selectedPaths().size() == 1;
+        if (one)
+            menu.addAction("Rename", this, [this] { renameSelected(); });
+        menu.addAction("Copy to...", this, [this] { copySelected(); });
+        menu.addAction("Move to...", this, [this] { moveSelected(); });
+        if (one)
+            menu.addAction("Properties", this, [this] { showPropertiesSelected(); });
+        menu.addSeparator();
+        menu.addAction("Move to Trash", this, [this] { deleteSelected(); });
+    }
+    else if (!searching)
+    {
+        fileView->clearSelection();
+        menu.addAction("New folder", this, [this] { createFolder(); });
+        menu.addAction("New file", this, [this] { createFile(); });
+        menu.addSeparator();
+        menu.addAction("Refresh", this, [this] { refreshView(); });
+        QAction *hidden = menu.addAction("Show hidden files", this, [this] { toggleHidden(); });
+        hidden->setCheckable(true);
+        hidden->setChecked(fileModel->filter() & QDir::Hidden);
+    }
+
+    if (!menu.isEmpty())
+        menu.exec(fileView->viewport()->mapToGlobal(position));
+}
+
+void MainWindow::createFile()
+{
+    bool accepted = false;
+    const QString name = QInputDialog::getText(
+        this, "Create file", "File name:",
+        QLineEdit::Normal, "New file.txt", &accepted).trimmed();
+
+    if (!accepted || name.isEmpty())
         return;
 
-    const QModelIndex clickedIndex = fileView->indexAt(position);
-    if (clickedIndex.isValid())
-        fileView->setCurrentIndex(clickedIndex);
+    if (name == "." || name == ".." ||
+        name.contains('/') || name.contains('\\'))
+    {
+        QMessageBox::warning(this, "Invalid name",
+                             "Enter a file name without path separators.");
+        return;
+    }
 
-    QMenu menu(this);
-    QAction *newFolderAction = menu.addAction("New folder");
-    QAction *renameAction = menu.addAction("Rename");
-    QAction *copyAction = menu.addAction("Copy to...");
-    QAction *moveAction = menu.addAction("Move to...");
-    QAction *propertiesAction = menu.addAction("Properties");
-    menu.addSeparator();
-    QAction *deleteAction = menu.addAction("Move to Trash");
+    // NewOnly fails instead of overwriting an existing file
+    QFile file(QDir(currentPath).filePath(name));
+    if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly))
+    {
+        QMessageBox::warning(this, "Could not create file",
+                             "The name may already exist, or you lack permission.");
+        return;
+    }
 
-    const bool hasSelection = !selectedPath().isEmpty();
-    renameAction->setEnabled(hasSelection);
-    copyAction->setEnabled(hasSelection);
-    moveAction->setEnabled(hasSelection);
-    propertiesAction->setEnabled(hasSelection);
-    deleteAction->setEnabled(hasSelection);
-
-    QAction *chosen = menu.exec(fileView->viewport()->mapToGlobal(position));
-
-    if (chosen == newFolderAction)
-        createFolder();
-    else if (chosen == renameAction)
-        renameSelected();
-    else if (chosen == copyAction)
-        copySelected();
-    else if (chosen == moveAction)
-        moveSelected();
-    else if (chosen == propertiesAction)
-        showPropertiesSelected();
-    else if (chosen == deleteAction)
-        deleteSelected();
+    file.close();
+    refreshView();
 }
 
 void MainWindow::createFolder()
@@ -1671,163 +1766,128 @@ void MainWindow::renameSelected()
     refreshView();
 }
 
-void MainWindow::copySelected()
+void MainWindow::copySelected() { transfer(false); }
+
+void MainWindow::moveSelected() { transfer(true); }
+
+void MainWindow::transfer(bool move)
 {
-    const QString sourcePath = selectedPath();
-    if (sourcePath.isEmpty())
+    const QStringList paths = selectedPaths();
+    if (paths.isEmpty())
         return;
-
-    const QString destinationFolder = QFileDialog::getExistingDirectory(
+    const QString folder = QFileDialog::getExistingDirectory(
         this, "Choose destination folder", currentPath);
-    if (destinationFolder.isEmpty())
+    if (folder.isEmpty())
         return;
 
-    const QFileInfo sourceInfo(sourcePath);
-    const QString destinationPath =
-        QDir(destinationFolder).filePath(sourceInfo.fileName());
-
-    if (QDir::cleanPath(sourcePath) == QDir::cleanPath(destinationPath))
+    std::atomic<bool> cancel{false};
+    std::atomic<qint64> done{0};
+    QProgressDialog progress(move ? "Moving..." : "Copying...", "Cancel", 0, 0, this);
+    progress.setWindowModality(Qt::ApplicationModal);
+    progress.setMinimumDuration(0);
+    connect(&progress, &QProgressDialog::canceled, this, [&cancel] { cancel = true; });
+    QTimer ticker;
+    connect(&ticker, &QTimer::timeout, this, [&]
     {
-        QMessageBox::warning(this, "Invalid destination",
-                             "Choose a different destination folder.");
-        return;
-    }
+        progress.setLabelText(QString(move ? "Moving... " : "Copying... ") + formatFileSize(done));
+    });
+    ticker.start(200);
 
-    const QString source = QDir::cleanPath(sourcePath);
-    const QString target = QDir::cleanPath(destinationFolder);
-    if (sourceInfo.isDir() &&
-        (target == source || target.startsWith(source + '/')))
+    QStringList failed;
+    for (const QString &path : paths)
     {
-        QMessageBox::warning(this, "Invalid destination",
-                             "A folder cannot be copied inside itself.");
-        return;
-    }
+        if (cancel)
+            break;
+        const QFileInfo info(path);
+        const QString source = QDir::cleanPath(path);
+        QString target = QDir(folder).filePath(info.fileName());
+        const bool same = QDir::cleanPath(target) == source;
+        const QString real = info.canonicalFilePath();
+        const QString realFolder = QFileInfo(folder).canonicalFilePath();
 
-    if (QFileInfo::exists(destinationPath))
-    {
-        QMessageBox::warning(this, "Already exists",
-                             "The destination already contains an item with that name.");
-        return;
-    }
-
-    if (!copyPath(sourcePath, destinationPath))
-    {
-        QFileInfo partial(destinationPath);
-        if (partial.isDir())
-            QDir(destinationPath).removeRecursively();
-        else
-            QFile::remove(destinationPath);
-
-        QMessageBox::warning(this, "Copy failed",
-                             "Check available space and permissions, then try again.");
-        return;
-    }
-
-    if (QDir::cleanPath(destinationFolder) == QDir::cleanPath(currentPath))
-        refreshView();
-
-    QMessageBox::information(this, "Copy complete",
-                             "The item was copied successfully.");
-}
-
-void MainWindow::moveSelected()
-{
-    const QString sourcePath = selectedPath();
-    if (sourcePath.isEmpty())
-        return;
-
-    const QString destinationFolder = QFileDialog::getExistingDirectory(
-        this, "Choose destination folder", currentPath);
-    if (destinationFolder.isEmpty())
-        return;
-
-    const QFileInfo sourceInfo(sourcePath);
-    const QString destinationPath =
-        QDir(destinationFolder).filePath(sourceInfo.fileName());
-
-    if (QDir::cleanPath(sourcePath) == QDir::cleanPath(destinationPath))
-        return;
-
-    if (sourceInfo.isDir())
-    {
-        const QString sourcePrefix =
-            QDir::cleanPath(sourcePath) + '/';
-        const QString cleanDestination = QDir::cleanPath(destinationFolder);
-
-        if (cleanDestination == QDir::cleanPath(sourcePath) ||
-            cleanDestination.startsWith(sourcePrefix))
+        if (info.isDir() && !info.isSymLink() &&
+            (realFolder == real || realFolder.startsWith(real + '/')))
         {
-            QMessageBox::warning(this, "Invalid destination",
-                                 "A folder cannot be moved inside itself.");
-            return;
+            failed << info.fileName() + " (cannot go inside itself)";
+            continue;
         }
-    }
+        if (move && same)
+            continue;
 
-    if (QFileInfo::exists(destinationPath))
-    {
-        QMessageBox::warning(this, "Already exists",
-                             "The destination already contains an item with that name.");
-        return;
-    }
-
-    bool moved = sourceInfo.isDir()
-        ? QDir().rename(sourcePath, destinationPath)
-        : QFile::rename(sourcePath, destinationPath);
-
-    if (!moved && copyPath(sourcePath, destinationPath))
-    {
-        moved = sourceInfo.isDir()
-            ? QDir(sourcePath).removeRecursively()
-            : QFile::remove(sourcePath);
-
-        if (!moved)
+        bool replace = false;
+        if (exists(target))
         {
-            QFileInfo partial(destinationPath);
-            if (partial.isDir())
-                QDir(destinationPath).removeRecursively();
+            QMessageBox box(QMessageBox::Question, "Name already exists",
+                            info.fileName() + " is already there.", QMessageBox::Cancel, this);
+            QPushButton *replaceButton = nullptr;
+            if (!same && !source.startsWith(QDir::cleanPath(target) + '/'))
+                replaceButton = box.addButton("Replace", QMessageBox::DestructiveRole);
+            QPushButton *keep = box.addButton("Keep both", QMessageBox::AcceptRole);
+            QPushButton *skip = box.addButton("Skip", QMessageBox::RejectRole);
+            box.exec();
+            if (box.clickedButton() == skip)
+                continue;
+            if (box.clickedButton() == keep)
+                target = freeName(target);
+            else if (replaceButton && box.clickedButton() == replaceButton)
+                replace = true;
             else
-                QFile::remove(destinationPath);
+                break;
         }
-    }
 
-    if (!moved)
-    {
-        QMessageBox::warning(
-            this, "Move failed",
-            "ARC could not complete the move. The original item should remain in place.");
-        return;
-    }
+        // Same drive: a move is just a rename
+        if (move && !replace && QDir().rename(path, target))
+            continue;
 
+        // Copy under a temporary name, so a failure never damages anything
+        const QString partial = target + ".arc-partial-" +
+                                QUuid::createUuid().toString(QUuid::Id128);
+        progress.show();
+        QEventLoop loop;
+        QFutureWatcher<bool> watcher;
+        connect(&watcher, &QFutureWatcher<bool>::finished, &loop, &QEventLoop::quit);
+        watcher.setFuture(QtConcurrent::run([&cancel, &done, path, partial]
+        {
+            return copyTree(path, partial, cancel, done);
+        }));
+        loop.exec();
+
+        // A replaced item goes to Trash, never deleted outright
+        if (!watcher.result() || cancel ||
+            (replace && !QFile::moveToTrash(target)) ||
+            !QDir().rename(partial, target))
+        {
+            if (exists(partial))
+                removePath(partial);
+            if (!cancel)
+                failed << info.fileName();
+            continue;
+        }
+        if (move && !removePath(path))
+            failed << info.fileName() + " (copied, but the original could not be fully removed)";
+    }
+    progress.reset();
     refreshView();
-    QMessageBox::information(this, "Move complete",
-                             "The item was moved successfully.");
+    if (!failed.isEmpty())
+        QMessageBox::warning(this, "Some items had problems", failed.join('\n'));
 }
 
 void MainWindow::deleteSelected()
 {
-    const QString path = selectedPath();
-    if (path.isEmpty())
+    const QStringList paths = selectedPaths();
+    if (paths.isEmpty())
         return;
-
-    const QFileInfo info(path);
-    const QMessageBox::StandardButton answer = QMessageBox::question(
-        this, "Move to Trash",
-        "Move \"" + info.fileName() + "\" to the system Trash?",
-        QMessageBox::Yes | QMessageBox::Cancel,
-        QMessageBox::Cancel);
-
-    if (answer != QMessageBox::Yes)
+    const QString what = paths.size() == 1
+        ? QFileInfo(paths.first()).fileName()
+        : QString::number(paths.size()) + " items";
+    if (QMessageBox::question(this, "Move to Trash", "Move " + what + " to the system Trash?",
+            QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
         return;
-
-    QString trashPath;
-    if (!QFile::moveToTrash(path, &trashPath))
-    {
-        QMessageBox::warning(
-            this, "Could not move to Trash",
-            "ARC could not move this item to the system Trash. "
-            "It has not been permanently deleted.");
-        return;
-    }
-
+    QStringList failed;
+    for (const QString &path : paths)
+        if (!QFile::moveToTrash(path))
+            failed << QFileInfo(path).fileName();
     refreshView();
+    if (!failed.isEmpty())
+        QMessageBox::warning(this, "Could not move to Trash", failed.join('\n'));
 }

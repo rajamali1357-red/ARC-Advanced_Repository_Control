@@ -90,11 +90,15 @@ private:
 
     void showContextMenu(const QPoint &position);
     void createFolder();
+    void createFile();
     void renameSelected();
     void copySelected();
     void moveSelected();
     void deleteSelected();
     QString selectedPath() const;
+    QStringList selectedPaths() const;
+    void toggleHidden();
+    void transfer(bool move);
 };
 
 #endif
